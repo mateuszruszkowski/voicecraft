@@ -71,11 +71,18 @@ cargo test --workspace
 cargo build --workspace
 ```
 
-Dry-run relay:
+Dry-run relay (no ChatGPT):
 
 ```bash
 VOICECRAFT_DRY_RUN=1 VOICECRAFT_RELAY_TOKEN=dev \
   cargo run -p voicecraft-relay -- --bind 127.0.0.1:8893 --dry-run
+```
+
+Live relay (host must have `codex login`; token never leaves the machine):
+
+```bash
+VOICECRAFT_RELAY_TOKEN=dev \
+  cargo run -p voicecraft-relay -- --bind 127.0.0.1:8893
 ```
 
 ## Pull requests

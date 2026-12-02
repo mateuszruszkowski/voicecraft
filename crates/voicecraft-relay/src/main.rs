@@ -1,8 +1,11 @@
 //! VoiceCraft relay — HTTP front for ChatGPT/Codex dictation.
 //!
-//! v0.1 ships a working HTTP surface + deterministic cleanup. Live Codex
-//! transcribe wiring lands next (see ROADMAP). Use `--dry-run` to exercise
-//! multipart → commands/dictionary without network.
+//! Live path: multipart audio → local `codex app-server` credentials →
+//! `chatgpt.com/backend-api/transcribe` → deterministic command/dictionary
+//! cleanup (LLM cleanup is milestone M1b). Use `--dry-run` for offline tests.
+
+mod chatgpt;
+mod codex;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,8 +23,11 @@ use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use voicecraft_core::{
     apply_commands, pack_cleanup_prompt, CleanupBundle, CleanupModelHint, CommandsConfig,
-    Dictionary,
+    Dictionary, MIN_AUDIO_BYTES,
 };
+
+use chatgpt::{guess_mime, ChatGptTranscriber, SharedTranscriber, TranscribeError};
+use codex::resolve_codex_bin;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -37,6 +43,10 @@ struct Args {
     /// Shared bearer token clients must send.
     #[arg(long, env = "VOICECRAFT_RELAY_TOKEN")]
     token: Option<String>,
+
+    /// Path to the `codex` binary.
+    #[arg(long, env = "VOICECRAFT_CODEX", default_value = "codex")]
+    codex: PathBuf,
 
     /// YAML spoken-commands file.
     #[arg(
@@ -65,6 +75,7 @@ struct AppState {
     commands: CommandsConfig,
     dictionary: Dictionary,
     dry_run: bool,
+    transcriber: Option<SharedTranscriber>,
 }
 
 #[derive(Serialize)]
@@ -85,17 +96,24 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
     if args.token.as_ref().map(|t| t.is_empty()).unwrap_or(true) && !args.dry_run {
-        warn!("VOICECRAFT_RELAY_TOKEN unset; only /health without auth in dry-run is useful");
+        warn!("VOICECRAFT_RELAY_TOKEN unset; clients will get 503 until it is set");
     }
 
     let commands = load_commands(&args.commands)?;
     let dictionary = load_dictionary(&args.dictionary)?;
+    let codex_bin = resolve_codex_bin(Some(args.codex));
+    let transcriber = if args.dry_run {
+        None
+    } else {
+        Some(Arc::new(ChatGptTranscriber::new(codex_bin)))
+    };
 
     let state = Arc::new(AppState {
         token: args.token.filter(|t| !t.is_empty()),
         commands,
         dictionary,
         dry_run: args.dry_run,
+        transcriber,
     });
 
     let app = Router::new()
@@ -203,10 +221,16 @@ async fn transcribe(
     }
 
     let mut audio: Option<bytes::Bytes> = None;
+    let mut filename = String::from("audio.wav");
+    let mut content_type: Option<String> = None;
     let mut raw_override: Option<String> = None;
     while let Ok(Some(field)) = multipart.next_field().await {
         let name = field.name().unwrap_or("").to_string();
         if name == "file" {
+            if let Some(n) = field.file_name() {
+                filename = n.to_string();
+            }
+            content_type = field.content_type().map(|m| m.to_string());
             if let Ok(data) = field.bytes().await {
                 audio = Some(data);
             }
@@ -224,15 +248,61 @@ async fn transcribe(
                 audio.as_ref().map(|b| b.len()).unwrap_or(0)
             )
         });
-        let text = state
-            .dictionary
-            .apply(&apply_commands(&raw, &state.commands).unwrap_or(raw.clone()));
+        let text = cleanup_text(&raw, &state);
         return Json(json!({ "text": text, "dry_run": true })).into_response();
     }
 
-    // Live Codex/ChatGPT path — tracked in ROADMAP milestone M1.
-    Json(json!({
-        "error": "live ChatGPT/Codex transcribe not wired yet; run with --dry-run or wait for M1",
-    }))
-    .into_response()
+    let Some(audio) = audio else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing multipart field file" })),
+        )
+            .into_response();
+    };
+    if audio.len() < MIN_AUDIO_BYTES {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "recording too short" })),
+        )
+            .into_response();
+    }
+
+    let Some(transcriber) = state.transcriber.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "transcriber unavailable" })),
+        )
+            .into_response();
+    };
+
+    let (mime, upload_name) = guess_mime(&filename, content_type.as_deref());
+    match transcriber
+        .transcribe(audio, &upload_name, &mime)
+        .await
+    {
+        Ok(raw) => {
+            let text = cleanup_text(&raw, &state);
+            Json(json!({ "text": text, "raw": raw })).into_response()
+        }
+        Err(err) => map_transcribe_error(err).into_response(),
+    }
+}
+
+fn cleanup_text(raw: &str, state: &AppState) -> String {
+    state
+        .dictionary
+        .apply(&apply_commands(raw, &state.commands).unwrap_or_else(|_| raw.to_string()))
+}
+
+fn map_transcribe_error(err: TranscribeError) -> (StatusCode, Json<serde_json::Value>) {
+    let (code, msg) = match &err {
+        TranscribeError::TooLarge => (StatusCode::BAD_REQUEST, err.to_string()),
+        TranscribeError::AuthRejected => (StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
+        TranscribeError::Codex(c) => (StatusCode::SERVICE_UNAVAILABLE, c.to_string()),
+        TranscribeError::Network(_) => (StatusCode::BAD_GATEWAY, err.to_string()),
+        TranscribeError::Http(_) | TranscribeError::BadBody => {
+            (StatusCode::BAD_GATEWAY, err.to_string())
+        }
+    };
+    (code, Json(json!({ "error": msg })))
 }

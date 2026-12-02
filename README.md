@@ -21,11 +21,12 @@ Built to be driven from **T3 Code**. See [AGENTS.md](AGENTS.md).
 | Rust workspace (`core`, `relay`, `cli`) | Compiles + unit tests |
 | Spoken commands + dictionary | Working offline / dry-run |
 | Cleanup prompt packer (Codex / Luna) | Working |
-| Live ChatGPT/Codex transcribe in relay | Milestone M1 |
+| Live ChatGPT/Codex transcribe in relay | Working (needs `codex login` on host) |
+| Codex LLM cleanup (Luna) | Milestone M1b (deterministic cleanup already on) |
 | Android floating-bubble APK | Milestone M2 |
 | On-device offline ASR | Roadmap only |
 
-## Quick start (relay dry-run)
+## Quick start
 
 ```bash
 cargo test --workspace
@@ -34,12 +35,20 @@ cargo build --release --workspace
 # deterministic cleanup without network
 cargo run -p voicecraft-cli -- clean "wyślij jutro cofnij raport na rogue"
 
+# dry-run relay (no ChatGPT)
 VOICECRAFT_DRY_RUN=1 VOICECRAFT_RELAY_TOKEN=dev \
   cargo run -p voicecraft-relay -- --bind 127.0.0.1:8893 --dry-run
+
+# live relay (Codex session on this host)
+VOICECRAFT_RELAY_TOKEN=dev \
+  cargo run -p voicecraft-relay -- --bind 127.0.0.1:8893
 ```
 
 ```bash
 curl -s -H "Authorization: Bearer dev" http://127.0.0.1:8893/health
+curl -s -H "Authorization: Bearer dev" \
+  -F "file=@clip.wav;type=audio/wav" \
+  http://127.0.0.1:8893/v1/audio/transcriptions
 ```
 
 ## Architecture

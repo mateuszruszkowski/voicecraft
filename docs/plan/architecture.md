@@ -11,9 +11,9 @@ Phone adds a floating bubble and talks to a **Rust relay** on Studio over Tailsc
 1. Client records (default **Opus in WebM**; WAV selectable).
 2. `POST /v1/audio/transcriptions` with `Authorization: Bearer <relay token>`.
 3. Relay obtains ChatGPT token from local `codex app-server` (never returned to phone).
-4. Relay uploads audio to `https://chatgpt.com/backend-api/transcribe`.
-5. Cleanup: pack prompt (`voicecraft_core::pack_cleanup_prompt`) → Codex text model
-   (hint: Luna) with commands + dictionary; on failure, deterministic `apply_commands` + dictionary.
+4. Relay uploads audio to `https://chatgpt.com/backend-api/transcribe` (M1 wired).
+5. Cleanup today: deterministic `apply_commands` + dictionary after ASR.
+   M1b: pack prompt (`voicecraft_core::pack_cleanup_prompt`) → Codex text model (Luna).
 6. JSON `{ "text": "..." }` → client Accessibility insert (`ACTION_SET_TEXT` / paste).
 
 ## Why Rust here
