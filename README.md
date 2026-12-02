@@ -23,7 +23,7 @@ Built to be driven from **T3 Code**. See [AGENTS.md](AGENTS.md).
 | Cleanup prompt packer (Codex / Luna) | Working |
 | Live ChatGPT/Codex transcribe in relay | Working (needs `codex login` on host) |
 | Codex LLM cleanup (Luna) | Milestone M1b (deterministic cleanup already on) |
-| Android floating-bubble APK | Milestone M2 |
+| Android floating-bubble APK | Sources under `apps/android` (build with Gradle) |
 | On-device offline ASR | Roadmap only |
 
 ## Quick start

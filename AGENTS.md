@@ -55,7 +55,7 @@ Before calling work done, say which applied:
 | `crates/voicecraft-relay` | HTTP relay binary |
 | `crates/voicecraft-cli` | `voicecraft` CLI |
 | `config/` | Default commands + dictionary |
-| `apps/android/` | Android bubble client (planned) |
+| `apps/android/` | Android bubble client (`dev.voicecraft.app`) |
 | `docs/plan/` | Architecture notes for agents |
 | `skills/` | T3 / Codex / Claude / Cursor skills (tstack-shaped) |
 | `evals/golden/` | raw → expected cleanup fixtures |

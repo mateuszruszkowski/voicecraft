@@ -9,7 +9,7 @@
 | M0 | Rust workspace green | `core` + `relay` dry-run + `cli` — **done on main** |
 | M1 | Live Codex transcribe | Relay → local `codex app-server` → `chatgpt.com/backend-api/transcribe`; then deterministic commands/dictionary — **done on main** |
 | M1b | Codex cleanup call | After ASR, one short prompt (Luna by default); fallback to deterministic commands on failure |
-| M2 | Android APK v0 | Floating bubble, mic, overlay, Accessibility insert; codec picker (Opus/WebM default, WAV fallback); relay URL + token overrides |
+| M2 | Android APK v0 | Floating bubble, mic, overlay, Accessibility insert; codec picker (Opus/WebM default, WAV fallback); relay URL + token overrides — **sources on main** |
 | M2b | Eval loop | Session logs raw→cleaned; dictionary candidates; `evals/golden` CI |
 | M3 | Packaging | Separate GitHub Release assets: `relay-*` and `apk-*` |
 
