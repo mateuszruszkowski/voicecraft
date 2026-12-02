@@ -4,7 +4,7 @@
 .env
 .env.*
 !.env.example
-plan/
+/plan/
 .idea/
 .vscode/
 *.apk
