@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Minimal waiter for non-T3 hosts. Prefer watch_pull_request inside T3 Code.
+set -euo pipefail
+pr="${1:?usage: pr-wait <pr> [--repo owner/name]}"
+repo=""
+shift || true
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --repo) repo="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+args=(pr checks "$pr" --watch --interval 60)
+if [[ -n "$repo" ]]; then
+  args+=(--repo "$repo")
+fi
+exec gh "${args[@]}"

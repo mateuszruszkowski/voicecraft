@@ -1,0 +1,12 @@
+[package]
+name = "voicecraft-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared dictation cleanup: spoken commands, dictionary, prompt packing"
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }

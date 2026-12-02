@@ -1,0 +1,16 @@
+# Spoken commands applied during Codex cleanup (and deterministically in tests).
+commands:
+  - phrases: ["cofnij", "cofnij słowo", "scratch that", "delete last"]
+    action:
+      type: delete_previous_word
+  - phrases: ["nowa linia", "new line", "newline"]
+    action:
+      type: newline
+  - phrases: ["kropka", "period", "full stop"]
+    action:
+      type: replace_with
+      value: "."
+  - phrases: ["przecinek", "comma"]
+    action:
+      type: replace_with
+      value: ","

@@ -1,0 +1,16 @@
+/target
+**/*.rs.bk
+.DS_Store
+.env
+.env.*
+!.env.example
+plan/
+.idea/
+.vscode/
+*.apk
+local.properties
+.claude/
+.cursor/
+.codex/
+.t3/
+/target/

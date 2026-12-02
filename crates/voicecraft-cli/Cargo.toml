@@ -1,0 +1,19 @@
+[package]
+name = "voicecraft-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI helpers for VoiceCraft cleanup and golden evals"
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "voicecraft"
+path = "src/main.rs"
+
+[dependencies]
+voicecraft-core = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
