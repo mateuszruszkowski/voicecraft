@@ -67,7 +67,12 @@ impl ChatGptTranscriber {
         let _guard = self.lock.lock().await;
         let creds = codex_credentials(&self.codex_bin, false).await?;
         let (status, data) = self
-            .post(&creds.token, &creds.account_id, &content_type, bytes.clone())
+            .post(
+                &creds.token,
+                &creds.account_id,
+                &content_type,
+                bytes.clone(),
+            )
             .await?;
         let (status, data) = if status == 401 {
             drop(creds);
@@ -238,10 +243,7 @@ mod tests {
         let audio = Bytes::from_static(b"RIFF....WAVE");
         let body = build_multipart_body(&audio, "clip.webm", "audio/webm");
         assert!(body.content_type.contains("boundary="));
-        assert!(body
-            .bytes
-            .windows(audio.len())
-            .any(|w| w == audio.as_ref()));
+        assert!(body.bytes.windows(audio.len()).any(|w| w == audio.as_ref()));
         let s = String::from_utf8_lossy(&body.bytes);
         assert!(s.contains("audio/webm"));
     }

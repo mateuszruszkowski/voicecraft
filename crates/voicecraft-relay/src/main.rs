@@ -6,12 +6,13 @@
 
 mod chatgpt;
 mod codex;
+mod tailscale;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{Multipart, State};
+use axum::extract::{ConnectInfo, Multipart, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -28,6 +29,7 @@ use voicecraft_core::{
 
 use chatgpt::{guess_mime, ChatGptTranscriber, SharedTranscriber, TranscribeError};
 use codex::resolve_codex_bin;
+use tailscale::{resolve_tailscale_bin, TailscaleAuthMode, TailscaleVerifier};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -67,11 +69,25 @@ struct Args {
     /// Skip ChatGPT; return deterministic command/dictionary cleanup of empty/raw text field.
     #[arg(long, env = "VOICECRAFT_DRY_RUN")]
     dry_run: bool,
+
+    /// Tailscale peer verification mode (`auto` enables when bound to a Tailscale IP).
+    #[arg(
+        long,
+        env = "VOICECRAFT_TAILSCALE_AUTH",
+        value_enum,
+        default_value_t = TailscaleAuthMode::Auto
+    )]
+    tailscale_auth: TailscaleAuthMode,
+
+    /// Path to the `tailscale` CLI binary.
+    #[arg(long, env = "VOICECRAFT_TAILSCALE", default_value = "tailscale")]
+    tailscale_bin: PathBuf,
 }
 
 #[derive(Clone)]
 struct AppState {
     token: Option<String>,
+    tailscale: Option<Arc<TailscaleVerifier>>,
     commands: CommandsConfig,
     dictionary: Dictionary,
     dry_run: bool,
@@ -83,6 +99,9 @@ struct Health {
     ok: bool,
     version: &'static str,
     dry_run: bool,
+    auth: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<String>,
 }
 
 #[tokio::main]
@@ -95,8 +114,16 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    if args.token.as_ref().map(|t| t.is_empty()).unwrap_or(true) && !args.dry_run {
-        warn!("VOICECRAFT_RELAY_TOKEN unset; clients will get 503 until it is set");
+    let token = args.token.filter(|t| !t.is_empty());
+    let tailscale = if args.tailscale_auth.is_enabled(args.bind.ip()) {
+        let bin = resolve_tailscale_bin(Some(args.tailscale_bin.clone()));
+        Some(Arc::new(TailscaleVerifier::new(bin)))
+    } else {
+        None
+    };
+
+    if token.is_none() && tailscale.is_none() && !args.dry_run {
+        warn!("VOICECRAFT_RELAY_TOKEN unset without Tailscale auth; clients will get 503");
     }
 
     let commands = load_commands(&args.commands)?;
@@ -109,7 +136,8 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let state = Arc::new(AppState {
-        token: args.token.filter(|t| !t.is_empty()),
+        token: token.clone(),
+        tailscale: tailscale.clone(),
         commands,
         dictionary,
         dry_run: args.dry_run,
@@ -124,12 +152,22 @@ async fn main() -> anyhow::Result<()> {
         .with_state(state);
 
     info!(
-        "voicecraft-relay {} on http://{}",
+        "voicecraft-relay {} on http://{} (tailscale_auth={}, token={})",
         env!("CARGO_PKG_VERSION"),
-        args.bind
+        args.bind,
+        if tailscale.is_some() {
+            args.tailscale_auth.as_str()
+        } else {
+            "off"
+        },
+        if token.is_some() { "set" } else { "unset" },
     );
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -151,42 +189,65 @@ fn load_dictionary(path: &PathBuf) -> anyhow::Result<Dictionary> {
     }
 }
 
-fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
-    let Some(expected) = state.token.as_ref() else {
-        if state.dry_run {
-            return Ok(());
+async fn authorize(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_ip: IpAddr,
+) -> Result<&'static str, StatusCode> {
+    if let Some(expected) = state.token.as_ref() {
+        let got = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if got == format!("Bearer {expected}") {
+            return Ok("token");
         }
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    };
-    let got = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if got == format!("Bearer {expected}") {
-        Ok(())
-    } else {
-        Err(StatusCode::UNAUTHORIZED)
     }
+    if let Some(ts) = state.tailscale.as_ref() {
+        if let Some(peer_name) = ts.verify_peer(peer_ip).await {
+            tracing::debug!(%peer_ip, peer = %peer_name, "authorized via tailscale whois");
+            return Ok("tailscale");
+        }
+    }
+    if state.token.is_none() && state.dry_run {
+        return Ok("dry_run");
+    }
+    if state.token.is_none() && state.tailscale.is_none() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Err(StatusCode::UNAUTHORIZED)
 }
 
-async fn health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(code) = authorize(&state, &headers) {
-        return code.into_response();
-    }
+async fn health(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let auth = match authorize(&state, &headers, peer.ip()).await {
+        Ok(method) => method,
+        Err(code) => return code.into_response(),
+    };
+    let node = match state.tailscale.as_ref() {
+        Some(ts) => ts.self_node_name().await,
+        None => None,
+    };
     Json(Health {
         ok: true,
         version: env!("CARGO_PKG_VERSION"),
         dry_run: state.dry_run,
+        auth,
+        node,
     })
     .into_response()
 }
 
 async fn cleanup_preview(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize(&state, &headers) {
+    if let Err(code) = authorize(&state, &headers, peer.ip()).await {
         return code.into_response();
     }
     let raw = body
@@ -213,10 +274,11 @@ async fn cleanup_preview(
 
 async fn transcribe(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize(&state, &headers) {
+    if let Err(code) = authorize(&state, &headers, peer.ip()).await {
         return code.into_response();
     }
 
@@ -276,10 +338,7 @@ async fn transcribe(
     };
 
     let (mime, upload_name) = guess_mime(&filename, content_type.as_deref());
-    match transcriber
-        .transcribe(audio, &upload_name, &mime)
-        .await
-    {
+    match transcriber.transcribe(audio, &upload_name, &mime).await {
         Ok(raw) => {
             let text = cleanup_text(&raw, &state);
             Json(json!({ "text": text, "raw": raw })).into_response()
@@ -305,4 +364,70 @@ fn map_transcribe_error(err: TranscribeError) -> (StatusCode, Json<serde_json::V
         }
     };
     (code, Json(json!({ "error": msg })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn test_state(
+        token: Option<&str>,
+        tailscale: Option<Arc<TailscaleVerifier>>,
+        dry_run: bool,
+    ) -> AppState {
+        AppState {
+            token: token.map(str::to_string),
+            tailscale,
+            commands: CommandsConfig::default_pl_en(),
+            dictionary: Dictionary::default(),
+            dry_run,
+            transcriber: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn authorize_valid_bearer_token() {
+        let state = test_state(Some("secret"), None, false);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer secret".parse().unwrap(),
+        );
+        let res = authorize(&state, &headers, IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
+        assert_eq!(res, Ok("token"));
+    }
+
+    #[tokio::test]
+    async fn authorize_rejects_missing_token_when_tailscale_disabled() {
+        let state = test_state(Some("secret"), None, false);
+        let headers = HeaderMap::new();
+        let res = authorize(&state, &headers, IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
+        assert_eq!(res, Err(StatusCode::UNAUTHORIZED));
+    }
+
+    #[tokio::test]
+    async fn authorize_returns_503_when_both_token_and_tailscale_unset() {
+        let state = test_state(None, None, false);
+        let headers = HeaderMap::new();
+        let res = authorize(&state, &headers, IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
+        assert_eq!(res, Err(StatusCode::SERVICE_UNAVAILABLE));
+    }
+
+    #[tokio::test]
+    async fn authorize_allows_dry_run_without_token() {
+        let state = test_state(None, None, true);
+        let headers = HeaderMap::new();
+        let res = authorize(&state, &headers, IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
+        assert_eq!(res, Ok("dry_run"));
+    }
+
+    #[tokio::test]
+    async fn authorize_rejects_non_tailscale_ip_when_tailscale_enabled_without_token() {
+        let verifier = Arc::new(TailscaleVerifier::new(PathBuf::from("tailscale")));
+        let state = test_state(None, Some(verifier), false);
+        let headers = HeaderMap::new();
+        let res = authorize(&state, &headers, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42))).await;
+        assert_eq!(res, Err(StatusCode::UNAUTHORIZED));
+    }
 }

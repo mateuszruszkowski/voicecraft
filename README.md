@@ -39,9 +39,13 @@ cargo run -p voicecraft-cli -- clean "wyślij jutro cofnij raport na rogue"
 VOICECRAFT_DRY_RUN=1 VOICECRAFT_RELAY_TOKEN=dev \
   cargo run -p voicecraft-relay -- --bind 127.0.0.1:8893 --dry-run
 
-# live relay (Codex session on this host)
+# live relay (Codex session on this host; when bound to a Tailscale IP,
+# Tailscale `whois` authenticates peers in your tailnet without a token)
+cargo run -p voicecraft-relay -- --bind 100.110.110.100:8893
+
+# or with explicit bearer token (required for non-Tailscale binds)
 VOICECRAFT_RELAY_TOKEN=dev \
-  cargo run -p voicecraft-relay -- --bind 127.0.0.1:8893
+  cargo run -p voicecraft-relay -- --bind 127.0.0.1:8893 --tailscale-auth off
 ```
 
 ```bash

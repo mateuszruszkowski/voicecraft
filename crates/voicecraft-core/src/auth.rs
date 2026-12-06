@@ -47,10 +47,8 @@ mod tests {
     fn jwt_with_account(account: &str) -> String {
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
         let payload = URL_SAFE_NO_PAD.encode(
-            format!(
-                r#"{{"https://api.openai.com/auth":{{"chatgpt_account_id":"{account}"}}}}"#
-            )
-            .as_bytes(),
+            format!(r#"{{"https://api.openai.com/auth":{{"chatgpt_account_id":"{account}"}}}}"#)
+                .as_bytes(),
         );
         format!("{header}.{payload}.sig")
     }
