@@ -66,7 +66,7 @@ object TailscaleDiscovery {
     }
 
     @Suppress("DEPRECATION")
-    suspend fun discover(context: Context, port: Int, token: String): DiscoveryResult =
+    suspend fun discover(context: Context, port: Int): DiscoveryResult =
         withContext(Dispatchers.IO) {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 ?: return@withContext DiscoveryResult(false, null, null, emptyList())
@@ -131,7 +131,7 @@ object TailscaleDiscovery {
                                     ?.takeIf { it.isNotBlank() && it != ip }
                         }
                         val probeDeferred = async {
-                            probeHealth(ip, port, token)
+                            probeHealth(ip, port)
                         }
                         val fqdn = nameDeferred.await() ?: ip
                         val shortName = fqdn.substringBefore('.').ifBlank { ip }
@@ -170,13 +170,12 @@ object TailscaleDiscovery {
         RelayProbe.UNREACHABLE -> 3
     }
 
-    private fun probeHealth(ip: String, port: Int, token: String): Pair<RelayProbe, String?> {
+    // Probes every peer in the tailnet, so it never carries the relay token. A relay that
+    // needs the token answers 401 and shows up as AUTH_REQUIRED.
+    private fun probeHealth(ip: String, port: Int): Pair<RelayProbe, String?> {
         val builder = Request.Builder()
             .url("http://$ip:$port/health")
             .get()
-        if (token.isNotBlank()) {
-            builder.addHeader("Authorization", "Bearer $token")
-        }
         return try {
             probeClient.newCall(builder.build()).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()

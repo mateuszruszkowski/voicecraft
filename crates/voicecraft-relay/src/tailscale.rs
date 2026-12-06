@@ -157,12 +157,9 @@ pub fn parse_whois_peer(json: &str, self_info: &TailscaleSelf) -> Option<String>
         .unwrap_or(false);
     let peer_user_id = node.get("User").and_then(|u| u.as_u64());
 
-    if !is_tagged {
-        if let Some(expected_uid) = self_info.user_id {
-            if peer_user_id != Some(expected_uid) {
-                return None;
-            }
-        }
+    // Fail closed: without our own user ID an untagged peer cannot be matched.
+    if !is_tagged && (self_info.user_id.is_none() || peer_user_id != self_info.user_id) {
+        return None;
     }
 
     Some(node_name.split('.').next().unwrap_or(node_name).to_string())
@@ -378,6 +375,12 @@ mod tests {
         let different_user =
             r#"{"Node":{"Name":"friend.example-tailnet.ts.net.","User":123456789}}"#;
         assert_eq!(parse_whois_peer(different_user, &self_info), None);
+
+        let unknown_self = TailscaleSelf {
+            user_id: None,
+            ..self_info.clone()
+        };
+        assert_eq!(parse_whois_peer(same_user, &unknown_self), None);
 
         assert_eq!(parse_whois_peer("not-json", &self_info), None);
         assert_eq!(

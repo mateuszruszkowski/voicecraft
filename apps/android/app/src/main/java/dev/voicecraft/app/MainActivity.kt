@@ -219,7 +219,7 @@ private fun SettingsScreen(
         val port = parsePort(portText)
         scope.launch {
             scanning = true
-            discovery = TailscaleDiscovery.discover(context, port, token)
+            discovery = TailscaleDiscovery.discover(context, port)
             scanning = false
         }
     }
