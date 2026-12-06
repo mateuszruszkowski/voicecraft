@@ -14,6 +14,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,12 +23,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -45,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -95,9 +103,8 @@ private fun HomeScreen(onSettings: () -> Unit) {
     val context = LocalContext.current
     var perms by remember { mutableStateOf(Perms()) }
     var running by remember { mutableStateOf(OverlayService.alive) }
-    var configured by remember {
-        mutableStateOf(Prefs.relayBaseUrl.isNotBlank() && Prefs.relayToken.isNotBlank())
-    }
+    var configured by remember { mutableStateOf(Prefs.relayBaseUrl.isNotBlank()) }
+    var relayHost by remember { mutableStateOf(Prefs.relayHost) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -107,7 +114,8 @@ private fun HomeScreen(onSettings: () -> Unit) {
         while (true) {
             perms = readPerms(context)
             running = OverlayService.alive
-            configured = Prefs.relayBaseUrl.isNotBlank() && Prefs.relayToken.isNotBlank()
+            configured = Prefs.relayBaseUrl.isNotBlank()
+            relayHost = Prefs.relayHost
             delay(400)
         }
     }
@@ -128,10 +136,11 @@ private fun HomeScreen(onSettings: () -> Unit) {
                 color = MaterialTheme.colorScheme.onBackground
             )
             Spacer(Modifier.height(6.dp))
+            val hostLabel = relayHost.ifBlank { "relay" }
             Text(
                 text = when {
-                    running && Prefs.trigger == Trigger.HOLD -> "on · hold · Studio Codex"
-                    running -> "on · tap · Studio Codex"
+                    running && Prefs.trigger == Trigger.HOLD -> "on · hold · $hostLabel Codex"
+                    running -> "on · tap · $hostLabel Codex"
                     else -> "off"
                 },
                 fontSize = 13.sp,
@@ -142,7 +151,7 @@ private fun HomeScreen(onSettings: () -> Unit) {
             PermRow("Mikrofon", perms.mic) { requestAudio(permissionLauncher) }
             PermRow("Overlay", perms.overlay) { openOverlaySettings(context) }
             PermRow("Accessibility", perms.accessibility) { openAccessibilitySettings(context) }
-            PermRow("Studio relay", configured) { onSettings() }
+            PermRow("Relay Tailscale (${relayHost.ifBlank { "brak" }})", configured) { onSettings() }
 
             Spacer(Modifier.height(28.dp))
             val ready = perms.mic && perms.overlay && perms.accessibility && configured
@@ -163,7 +172,7 @@ private fun HomeScreen(onSettings: () -> Unit) {
 
             Spacer(Modifier.weight(1f))
             Text(
-                text = "Audio idzie Tailscale → Studio → ChatGPT (sesja Codex). Token Codex zostaje na Macu.",
+                text = "Audio idzie Tailscale → relay → ChatGPT (sesja Codex). Token w Tailscale jest opcjonalny.",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.secondary,
                 modifier = Modifier.padding(bottom = 28.dp)
@@ -172,20 +181,57 @@ private fun HomeScreen(onSettings: () -> Unit) {
     }
 }
 
+private fun parsePort(raw: String): Int =
+    raw.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: Prefs.DEFAULT_RELAY_PORT
+
 @Composable
 private fun SettingsScreen(
     themeMode: ThemeMode,
     onTheme: (ThemeMode) -> Unit,
     onDone: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var url by remember { mutableStateOf(Prefs.relayBaseUrl) }
+    var primaryHost by remember { mutableStateOf(Prefs.relayHost) }
+    var fallbackHost by remember { mutableStateOf(Prefs.fallbackHost) }
+    var portText by remember { mutableStateOf(Prefs.relayPort.toString()) }
     var token by remember { mutableStateOf(Prefs.relayToken) }
     var trigger by remember { mutableStateOf(Prefs.trigger) }
     var codec by remember { mutableStateOf(Prefs.audioCodec) }
     var onlyFocused by remember { mutableStateOf(Prefs.onlyWhenFocused) }
     var pingMsg by remember { mutableStateOf<String?>(null) }
     var pingOk by remember { mutableStateOf(false) }
+
+    var discovery by remember { mutableStateOf<DiscoveryResult?>(null) }
+    var scanning by remember { mutableStateOf(false) }
+    var pickerTarget by remember { mutableStateOf<Int?>(null) }
+
+    fun persistRelaySettings() {
+        val port = parsePort(portText)
+        portText = port.toString()
+        Prefs.relayPort = port
+        Prefs.relayHost = primaryHost
+        Prefs.fallbackHost = fallbackHost
+        Prefs.relayToken = token
+    }
+
+    fun runScan() {
+        val port = parsePort(portText)
+        scope.launch {
+            scanning = true
+            discovery = TailscaleDiscovery.discover(context, port, token)
+            scanning = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        runScan()
+    }
+
+    val peers = discovery?.peers.orEmpty()
+    val readyPeers = peers.filter {
+        it.probe == RelayProbe.READY || it.probe == RelayProbe.AUTH_REQUIRED
+    }
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Column(
@@ -203,8 +249,7 @@ private fun SettingsScreen(
             ) {
                 Text("Ustawienia", fontSize = 28.sp, fontWeight = FontWeight.Black)
                 TextButton(onClick = {
-                    Prefs.relayBaseUrl = url
-                    Prefs.relayToken = token
+                    persistRelaySettings()
                     Prefs.trigger = trigger
                     Prefs.audioCodec = codec
                     Prefs.onlyWhenFocused = onlyFocused
@@ -212,35 +257,123 @@ private fun SettingsScreen(
                 }) { Text("Gotowe") }
             }
 
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(16.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Urządzenia Tailscale", fontWeight = FontWeight.SemiBold)
+                TextButton(
+                    onClick = { runScan() },
+                    enabled = !scanning
+                ) {
+                    Text(if (scanning) "Szukam…" else "Odśwież listę")
+                }
+            }
+
+            val scanSummary = when {
+                scanning && discovery == null -> "Skanuję sieć Tailscale…"
+                discovery?.vpnActive == false -> "Tailscale VPN nieaktywny — wpisz nazwę lub włącz Tailscale"
+                discovery != null -> {
+                    val readyCount = peers.count { it.probe == RelayProbe.READY }
+                    "Znaleziono ${peers.size} urządzeń w Tailscale ($readyCount z aktywnym relay)"
+                }
+                else -> ""
+            }
+            if (scanSummary.isNotBlank()) {
+                Text(
+                    scanSummary,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+            }
+
+            if (readyPeers.isNotEmpty()) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    readyPeers.forEach { peer ->
+                        val badge = if (peer.probe == RelayProbe.READY) "OK" else "401"
+                        FilterChip(
+                            selected = primaryHost.equals(peer.name, ignoreCase = true) ||
+                                primaryHost == peer.ip,
+                            onClick = { primaryHost = peer.name },
+                            label = { Text("${peer.name} · $badge") }
+                        )
+                    }
+                }
+            }
+
             OutlinedTextField(
-                value = url,
-                onValueChange = { url = it },
-                label = { Text("Adres relay Studio") },
+                value = primaryHost,
+                onValueChange = { primaryHost = it },
+                label = { Text("Urządzenie Tailscale (główne)") },
                 singleLine = true,
+                trailingIcon = {
+                    TextButton(onClick = { pickerTarget = 0 }) { Text("Lista") }
+                },
                 modifier = Modifier.fillMaxWidth()
             )
+
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = fallbackHost,
+                onValueChange = { fallbackHost = it },
+                label = { Text("Backup relay (opcjonalnie)") },
+                singleLine = true,
+                trailingIcon = {
+                    TextButton(onClick = { pickerTarget = 1 }) { Text("Lista") }
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = portText,
+                onValueChange = { portText = it.filter(Char::isDigit).take(5) },
+                label = { Text("Port relay") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth()
+            )
+
             Spacer(Modifier.height(10.dp))
             OutlinedTextField(
                 value = token,
                 onValueChange = { token = it },
-                label = { Text("Token relay") },
+                label = { Text("Token relay (opcjonalny w Tailscale)") },
+                supportingText = {
+                    Text("W Tailscale zostaw puste — relay weryfikuje urządzenie przez Tailscale.")
+                },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth()
             )
+            if (token.isNotBlank()) {
+                TextButton(
+                    onClick = { token = "" },
+                    modifier = Modifier.align(Alignment.End)
+                ) {
+                    Text("Wyczyść token")
+                }
+            }
+
             Spacer(Modifier.height(8.dp))
             Button(
                 onClick = {
-                    Prefs.relayBaseUrl = url
-                    Prefs.relayToken = token
+                    persistRelaySettings()
                     scope.launch {
                         pingMsg = "Sprawdzam…"
                         pingOk = false
                         val outcome = RelayApi.ping()
                         pingOk = outcome.text != null
-                        pingMsg = outcome.text?.let { "OK — Studio odpowiada" }
-                            ?: outcome.error
+                        pingMsg = outcome.text ?: outcome.error
                     }
                 },
                 modifier = Modifier.fillMaxWidth()
@@ -307,6 +440,84 @@ private fun SettingsScreen(
                 }
             }
             Spacer(Modifier.height(40.dp))
+        }
+
+        val target = pickerTarget
+        if (target != null) {
+            AlertDialog(
+                onDismissRequest = { pickerTarget = null },
+                title = {
+                    Text(
+                        if (target == 1) "Backup relay (Tailscale)"
+                        else "Wybierz urządzenie Tailscale"
+                    )
+                },
+                text = {
+                    LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                        if (target == 1) {
+                            item {
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            fallbackHost = ""
+                                            pickerTarget = null
+                                        }
+                                        .padding(vertical = 10.dp)
+                                ) {
+                                    Text("Brak (wyłącz backup)", fontWeight = FontWeight.SemiBold)
+                                }
+                                HorizontalDivider()
+                            }
+                        }
+                        if (peers.isEmpty()) {
+                            item {
+                                Text(
+                                    "Brak wykrytych urządzeń Tailscale",
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.padding(vertical = 10.dp)
+                                )
+                            }
+                        } else {
+                            items(peers) { peer ->
+                                val status = when (peer.probe) {
+                                    RelayProbe.READY -> " · Relay OK"
+                                    RelayProbe.AUTH_REQUIRED -> " · wymaga tokenu (401)"
+                                    else -> ""
+                                }
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            if (target == 1) {
+                                                fallbackHost = peer.name
+                                            } else {
+                                                primaryHost = peer.name
+                                            }
+                                            pickerTarget = null
+                                        }
+                                        .padding(vertical = 10.dp)
+                                ) {
+                                    Text(peer.name, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "${peer.ip}$status",
+                                        fontSize = 12.sp,
+                                        color = if (peer.probe == RelayProbe.READY) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.secondary
+                                        }
+                                    )
+                                }
+                                HorizontalDivider()
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { pickerTarget = null }) { Text("Zamknij") }
+                }
+            )
         }
     }
 }

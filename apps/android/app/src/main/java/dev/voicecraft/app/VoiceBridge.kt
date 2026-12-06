@@ -1,0 +1,57 @@
+package dev.voicecraft.app
+
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Same-process bus between [OverlayService] and [InputWatchService].
+ *
+ * OEM broadcast filters (especially on vivo) are unreliable for
+ * accessibility ↔ app-service traffic, even with `setPackage` +
+ * `RECEIVER_NOT_EXPORTED`. Both services share a process, so we call
+ * each other directly.
+ */
+object VoiceBridge {
+
+    fun interface FocusListener {
+        fun onFocus(focused: Boolean)
+    }
+
+    fun interface InsertHandler {
+        /** @return true when the transcript was written into a field. */
+        fun insert(text: String): Boolean
+    }
+
+    private val focusListeners = CopyOnWriteArrayList<FocusListener>()
+    private val insertHandler = AtomicReference<InsertHandler?>(null)
+
+    @Volatile
+    var fieldFocused: Boolean = false
+        private set
+
+    fun addFocusListener(listener: FocusListener) {
+        focusListeners += listener
+        listener.onFocus(fieldFocused)
+    }
+
+    fun removeFocusListener(listener: FocusListener) {
+        focusListeners -= listener
+    }
+
+    fun setInsertHandler(handler: InsertHandler?) {
+        insertHandler.set(handler)
+    }
+
+    fun notifyFocus(focused: Boolean) {
+        fieldFocused = focused
+        for (listener in focusListeners) {
+            runCatching { listener.onFocus(focused) }
+        }
+    }
+
+    fun insert(text: String): Boolean {
+        if (text.isBlank()) return false
+        val handler = insertHandler.get() ?: return false
+        return runCatching { handler.insert(text) }.getOrDefault(false)
+    }
+}

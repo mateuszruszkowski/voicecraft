@@ -21,10 +21,11 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties   # gitignored
 
 ## Settings
 
-- Relay base URL (default `http://100.110.110.100:8893`)
-- Relay bearer token (same as `VOICECRAFT_RELAY_TOKEN` on Studio)
+- Tailscale relay device picker by MagicDNS name (auto-discovered from the active Tailscale VPN routes + PTR + `/health` probe; default `studio`, optional backup `rogo`)
+- Relay port (default `8893`, editable)
+- Relay bearer token (optional inside Tailscale — `voicecraft-relay` verifies the client node via `tailscale whois`)
 - Trigger: hold or tap
-- Codec: Opus/WebM (default, API 29+) or WAV fallback
+- Codec: WAV (default) or Opus/WebM (API 29+)
 - Only show bubble when a text field is focused
 
 No Codex / ChatGPT secrets on the device.

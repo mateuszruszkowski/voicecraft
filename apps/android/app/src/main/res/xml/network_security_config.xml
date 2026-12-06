@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Relay traffic runs over the WireGuard-encrypted Tailscale tunnel (http://100.x.y.z:8893). -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

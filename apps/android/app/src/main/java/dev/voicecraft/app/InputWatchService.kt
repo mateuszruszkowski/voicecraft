@@ -10,10 +10,14 @@ import android.content.IntentFilter
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.InputMethodManager
 import androidx.core.content.ContextCompat
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Watches for a focused editable field (so the bubble can appear) and writes
@@ -24,11 +28,31 @@ import androidx.core.content.ContextCompat
  */
 class InputWatchService : AccessibilityService() {
 
+    companion object {
+        private const val TAG = "VoiceCraft.A11y"
+
+        private val PLACEHOLDERS = listOf(
+            "SMS/MMS",
+            "SMS",
+            "MMS",
+            "Message",
+            "Wiadomość",
+            "Search",
+            "Szukaj",
+            "Type a message",
+            "Napisz wiadomość",
+            "Say something",
+            "Aa"
+        )
+    }
+
     private val handler = Handler(Looper.getMainLooper())
     private var hideTask: Runnable? = null
     private var reportedFocused = false
     private var lastTarget: AccessibilityNodeInfo? = null
     private var lastEditablePackage = ""
+
+    private val insertHandler = VoiceBridge.InsertHandler { text -> insertSync(text) }
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -36,16 +60,21 @@ class InputWatchService : AccessibilityService() {
         }
     }
 
+    /** Secondary path for older builds / external tooling. */
     private val insertReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val text = intent?.getStringExtra(OverlayService.EXTRA_TEXT) ?: return
             if (text.isBlank()) return
-            handler.post { report(inject(text)) }
+            handler.post {
+                val ok = inject(text)
+                report(ok)
+            }
         }
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        VoiceBridge.setInsertHandler(insertHandler)
         ContextCompat.registerReceiver(
             this,
             insertReceiver,
@@ -59,6 +88,7 @@ class InputWatchService : AccessibilityService() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         handler.post { notifyFocus(findEditable() != null) }
+        Log.i(TAG, "connected")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -81,11 +111,6 @@ class InputWatchService : AccessibilityService() {
         }
     }
 
-    /**
-     * A window change is one of: the keyboard opening, another app coming to
-     * the front, or the field going away. The bubble must go on the last two,
-     * and it must go at once.
-     */
     private fun onWindowChanged(pkg: String) {
         if (isIme(pkg)) return
 
@@ -97,7 +122,6 @@ class InputWatchService : AccessibilityService() {
         if (!reportedFocused) return
 
         if (pkg == lastEditablePackage) {
-            // Same app still in front; allow for a dialog or a re-layout.
             scheduleHideCheck()
         } else {
             hideNow()
@@ -122,6 +146,7 @@ class InputWatchService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
+        VoiceBridge.setInsertHandler(null)
         runCatching { unregisterReceiver(insertReceiver) }
         runCatching { unregisterReceiver(screenReceiver) }
         handler.removeCallbacksAndMessages(null)
@@ -144,7 +169,6 @@ class InputWatchService : AccessibilityService() {
         }
     }
 
-    /** Focus often drops briefly while a window animates, so confirm before hiding. */
     private fun scheduleHideCheck() {
         if (!reportedFocused) return
         hideTask?.let { handler.removeCallbacks(it) }
@@ -159,6 +183,7 @@ class InputWatchService : AccessibilityService() {
     }
 
     private fun broadcastFocus(focused: Boolean) {
+        VoiceBridge.notifyFocus(focused)
         sendBroadcast(
             Intent(OverlayService.ACTION_FOCUS)
                 .setPackage(packageName)
@@ -172,30 +197,29 @@ class InputWatchService : AccessibilityService() {
         val root = rootInActiveWindow ?: return null
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (focused != null && focused.isEditable && focused.isVisibleToUser) {
-            lastTarget = focused
+            lastTarget = AccessibilityNodeInfo.obtain(focused)
             lastEditablePackage = focused.packageName?.toString().orEmpty()
             return focused
         }
-        val found = search(root, 0)
+        val found = searchFocused(root, 0)
         if (found != null) {
-            lastTarget = found
+            lastTarget = AccessibilityNodeInfo.obtain(found)
             lastEditablePackage = found.packageName?.toString().orEmpty()
         }
         return found
     }.getOrNull()
 
-    private fun search(node: AccessibilityNodeInfo?, depth: Int): AccessibilityNodeInfo? {
-        if (node == null || depth > 14) return null
-        if (node.isEditable && node.isFocused) return node
+    private fun searchFocused(node: AccessibilityNodeInfo?, depth: Int): AccessibilityNodeInfo? {
+        if (node == null || depth > 16) return null
+        if (node.isEditable && node.isFocused && node.isVisibleToUser) return node
         for (i in 0 until node.childCount) {
             val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
-            val hit = search(child, depth + 1)
+            val hit = searchFocused(child, depth + 1)
             if (hit != null) return hit
         }
         return null
     }
 
-    /** Prefers the remembered node (it survives the keyboard closing), then live focus. */
     private fun targetForInsert(): AccessibilityNodeInfo? {
         val cached = lastTarget
         if (cached != null) {
@@ -207,8 +231,31 @@ class InputWatchService : AccessibilityService() {
 
     // --------------------------------------------------------------- inject
 
+    private fun insertSync(text: String): Boolean {
+        if (Looper.myLooper() == handler.looper) return inject(text)
+
+        val ok = AtomicBoolean(false)
+        val done = CountDownLatch(1)
+        handler.post {
+            try {
+                ok.set(inject(text))
+            } finally {
+                done.countDown()
+            }
+        }
+        runCatching { done.await(1500, TimeUnit.MILLISECONDS) }
+        return ok.get()
+    }
+
     private fun inject(text: String): Boolean {
-        val node = targetForInsert() ?: return false
+        val node = targetForInsert()
+        if (node == null) {
+            Log.w(TAG, "inject: no editable target")
+            return false
+        }
+
+        runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+        runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
 
         val base = existing(node)
         val merged = when {
@@ -217,34 +264,48 @@ class InputWatchService : AccessibilityService() {
             else -> "$base $text"
         }
 
-        val args = Bundle().apply {
-            putCharSequence(
-                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                merged
-            )
-        }
-        val written = runCatching {
-            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        }.getOrDefault(false)
-
-        if (written) {
+        if (setText(node, merged)) {
             moveCursorToEnd(node, merged.length)
+            Log.i(TAG, "inject: SET_TEXT ok (${merged.length} chars)")
             return true
         }
 
-        // Some app-owned editors reject ACTION_SET_TEXT; fall back to pasting.
+        if (base.isNotEmpty() && setText(node, "") && setText(node, text)) {
+            moveCursorToEnd(node, text.length)
+            Log.i(TAG, "inject: clear+SET_TEXT ok")
+            return true
+        }
+
+        if (paste(node, text)) {
+            Log.i(TAG, "inject: PASTE ok")
+            return true
+        }
+
+        Log.w(TAG, "inject: all strategies failed for ${node.className}")
+        return false
+    }
+
+    private fun setText(node: AccessibilityNodeInfo, value: String): Boolean {
+        val args = Bundle().apply {
+            putCharSequence(
+                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                value
+            )
+        }
+        return runCatching {
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        }.getOrDefault(false)
+    }
+
+    private fun paste(node: AccessibilityNodeInfo, value: String): Boolean {
         val clip = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val copied = runCatching {
-            clip.setPrimaryClip(ClipData.newPlainText("VoiceCraft", merged))
+            clip.setPrimaryClip(ClipData.newPlainText("VoiceCraft", value))
         }.isSuccess
-
         if (!copied) return false
 
-        val focused = runCatching {
-            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-        }.getOrDefault(false)
-
-        if (!focused) return false
+        runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+        runCatching { Thread.sleep(40) }
 
         return runCatching {
             node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
@@ -252,8 +313,8 @@ class InputWatchService : AccessibilityService() {
     }
 
     /**
-     * Placeholder text ("Search YouTube", "Message") is reported as the field's
-     * text by several apps, so treat a match with the hint as an empty field.
+     * Placeholder text ("Search YouTube", "SMS/MMS") is often reported as the
+     * field's text, so treat hint matches and common placeholders as empty.
      */
     private fun existing(node: AccessibilityNodeInfo): String {
         val current = runCatching { node.text?.toString().orEmpty() }.getOrDefault("")
@@ -261,6 +322,9 @@ class InputWatchService : AccessibilityService() {
 
         val hint = runCatching { node.hintText?.toString().orEmpty() }.getOrDefault("")
         if (hint.isNotEmpty() && current == hint) return ""
+
+        val normalized = current.trim()
+        if (PLACEHOLDERS.any { it.equals(normalized, ignoreCase = true) }) return ""
 
         val className = runCatching { node.className?.toString().orEmpty() }.getOrDefault("")
         val id = runCatching { node.viewIdResourceName.orEmpty() }.getOrDefault("")

@@ -2,6 +2,7 @@ package dev.voicecraft.app
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.net.URI
 
 enum class Trigger { HOLD, TAP }
 enum class ThemeMode { AUTO, LIGHT, DARK }
@@ -31,8 +32,15 @@ object Prefs {
 
     private const val FILE = "voicecraft_prefs"
 
+    const val DEFAULT_RELAY_HOST = "studio"
+    const val DEFAULT_FALLBACK_HOST = "rogo"
+    const val DEFAULT_RELAY_PORT = 8893
+
     /** Default Tailscale address of Studio voicecraft-relay. */
-    const val DEFAULT_RELAY_URL = "http://100.110.110.100:8893"
+    const val DEFAULT_RELAY_URL = "http://studio:8893"
+
+    /** Default Tailscale backup address (rogo) used on primary failure. */
+    const val DEFAULT_FALLBACK_RELAY_URL = "http://rogo:8893"
 
     @Volatile
     private var sp: SharedPreferences? = null
@@ -51,12 +59,91 @@ object Prefs {
         e.apply()
     }
 
+    fun buildRelayUrl(host: String, port: Int): String {
+        val trimmed = host.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            return trimmed.trimEnd('/')
+        }
+        val cleanHost = trimmed.trimEnd('/')
+        return if (cleanHost.contains(':')) {
+            "http://$cleanHost"
+        } else {
+            "http://$cleanHost:$port"
+        }
+    }
+
+    private fun migrateHostFromUrl(url: String?, fallback: String): String {
+        val raw = url?.trim().orEmpty()
+        if (raw.isEmpty()) return fallback
+        val parsedHost = runCatching { URI(raw).host }.getOrNull()?.trim().orEmpty()
+        return when (parsedHost) {
+            "" -> raw
+            "100.110.110.100" -> "studio"
+            "100.110.110.5" -> "rogo"
+            else -> parsedHost
+        }
+    }
+
+    private fun migratePortFromUrl(url: String?): Int? {
+        val raw = url?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val port = runCatching { URI(raw).port }.getOrNull() ?: -1
+        return port.takeIf { it in 1..65535 }
+    }
+
+    var relayPort: Int
+        get() {
+            val prefs = p()
+            val stored = if (prefs.contains("relay_port")) {
+                prefs.getInt("relay_port", DEFAULT_RELAY_PORT)
+            } else {
+                migratePortFromUrl(prefs.getString("relay_url", null)) ?: DEFAULT_RELAY_PORT
+            }
+            return stored.coerceIn(1, 65535)
+        }
+        set(value) = put { putInt("relay_port", value.coerceIn(1, 65535)) }
+
+    var relayHost: String
+        get() {
+            val prefs = p()
+            return if (prefs.contains("relay_host")) {
+                prefs.getString("relay_host", DEFAULT_RELAY_HOST).orEmpty().trim()
+            } else {
+                migrateHostFromUrl(prefs.getString("relay_url", null), DEFAULT_RELAY_HOST)
+            }
+        }
+        set(value) = put { putString("relay_host", value.trim()) }
+
+    var fallbackHost: String
+        get() {
+            val prefs = p()
+            return if (prefs.contains("fallback_host")) {
+                prefs.getString("fallback_host", DEFAULT_FALLBACK_HOST).orEmpty().trim()
+            } else {
+                migrateHostFromUrl(
+                    prefs.getString("fallback_relay_url", null),
+                    DEFAULT_FALLBACK_HOST
+                )
+            }
+        }
+        set(value) = put { putString("fallback_host", value.trim()) }
+
     var relayBaseUrl: String
-        get() = p().getString("relay_url", DEFAULT_RELAY_URL).orEmpty().trim()
-        set(value) = put { putString("relay_url", value.trim()) }
+        get() = buildRelayUrl(relayHost, relayPort)
+        set(value) = put {
+            putString("relay_host", migrateHostFromUrl(value, ""))
+            migratePortFromUrl(value)?.let { putInt("relay_port", it) }
+        }
+
+    var fallbackRelayUrl: String
+        get() = buildRelayUrl(fallbackHost, relayPort)
+        set(value) = put { putString("fallback_host", migrateHostFromUrl(value, "")) }
 
     var relayToken: String
-        get() = p().getString("relay_token", "").orEmpty()
+        get() = p().getString("relay_token", "").orEmpty().trim()
         set(value) = put { putString("relay_token", value.trim()) }
 
     var trigger: Trigger
@@ -67,8 +154,9 @@ object Prefs {
 
     var audioCodec: AudioCodec
         get() = runCatching {
-            AudioCodec.valueOf(p().getString("codec", AudioCodec.OPUS_WEBM.name)!!)
-        }.getOrDefault(AudioCodec.OPUS_WEBM)
+            // WAV is the reliable default across vivo / ChatGPT transcribe.
+            AudioCodec.valueOf(p().getString("codec", AudioCodec.WAV.name)!!)
+        }.getOrDefault(AudioCodec.WAV)
         set(value) = put { putString("codec", value.name) }
 
     var onlyWhenFocused: Boolean

@@ -104,7 +104,9 @@ class AudioCapture(private val context: Context) {
             return null
         }
         runCatching { recorder?.release() }
-        if (file == null || !file.exists() || file.length() < 256) {
+        // Tiny WebM containers can still be valid short clips; 64B rejects
+        // only clearly broken files from an aborted MediaRecorder.stop().
+        if (file == null || !file.exists() || file.length() < 64) {
             file?.delete()
             return null
         }

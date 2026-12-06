@@ -21,6 +21,7 @@ import android.os.IBinder
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ViewConfiguration
@@ -36,6 +37,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 /**
@@ -55,6 +57,7 @@ class OverlayService : Service() {
         const val EXTRA_TEXT = "text"
         const val EXTRA_OK = "ok"
 
+        private const val TAG = "VoiceCraft.Overlay"
         private const val CHANNEL = "bubble"
         private const val NOTIF_ID = 42
         private const val BASE_FLAGS =
@@ -96,6 +99,11 @@ class OverlayService : Service() {
     private var activePointer = MotionEvent.INVALID_POINTER_ID
     private var pressJob: Job? = null
 
+    private val focusListener = VoiceBridge.FocusListener { focused ->
+        fieldFocused = focused
+        updateBubbleVisibility()
+    }
+
     private val focusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             fieldFocused = intent?.getBooleanExtra(EXTRA_FOCUSED, false) ?: false
@@ -121,6 +129,8 @@ class OverlayService : Service() {
         Prefs.init(this)
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         ServiceCompat.startForeground(this, NOTIF_ID, notification("Ready"), foregroundType())
+        VoiceBridge.addFocusListener(focusListener)
+        fieldFocused = VoiceBridge.fieldFocused
         ContextCompat.registerReceiver(
             this, focusReceiver, IntentFilter(ACTION_FOCUS), ContextCompat.RECEIVER_NOT_EXPORTED
         )
@@ -130,6 +140,7 @@ class OverlayService : Service() {
         addBubble()
         alive = true
         RelayApi.warmup()
+        Log.i(TAG, "started url=${Prefs.relayBaseUrl} codec=${Prefs.audioCodec}")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -152,6 +163,7 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         alive = false
+        VoiceBridge.removeFocusListener(focusListener)
         runCatching { unregisterReceiver(focusReceiver) }
         runCatching { unregisterReceiver(resultReceiver) }
         capture.cancel()
@@ -337,6 +349,7 @@ class OverlayService : Service() {
         if (!capture.isRecording) return
         val audio = capture.stop()
         if (audio == null) {
+            Log.w(TAG, "endRecord: audio too short / stop failed")
             neutral("Too short")
             updateBubbleVisibility()
             return
@@ -347,13 +360,15 @@ class OverlayService : Service() {
         setStatus("Transcribing")
         vibrate(10)
         updateBubbleVisibility()
+        Log.i(TAG, "upload ${audio.bytes.size}B ${audio.fileName}")
 
         scope.launch {
-            val outcome = RelayApi.transcribe(audio)
+            val outcome = withContext(Dispatchers.IO) { RelayApi.transcribe(audio) }
             busy = false
             val text = outcome.text
+            Log.i(TAG, "transcribe textLen=${text?.length ?: 0} err=${outcome.error}")
             if (text.isNullOrBlank()) {
-                fail(outcome.error ?: "Transcription failed")
+                fail(outcome.error ?: "Nic nie rozpoznano")
             } else {
                 lastText = text
                 requestInsert(text)
@@ -366,7 +381,15 @@ class OverlayService : Service() {
 
     private fun requestInsert(text: String) {
         pendingInsert?.cancel()
-        // If the accessibility service is off or never answers, keep the text safe.
+        // Prefer the in-process bridge; broadcast is a fallback for older paths.
+        val ok = VoiceBridge.insert(text)
+        if (ok) {
+            Log.i(TAG, "insert via VoiceBridge ok")
+            settle("Inserted")
+            return
+        }
+
+        Log.w(TAG, "VoiceBridge insert failed; trying broadcast + clipboard fallback")
         pendingInsert = scope.launch {
             delay(1500)
             fallbackToClipboard(text)
