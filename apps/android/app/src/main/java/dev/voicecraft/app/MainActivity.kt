@@ -101,6 +101,9 @@ private fun App() {
 @Composable
 private fun HomeScreen(onSettings: () -> Unit) {
     val context = LocalContext.current
+    val versionName = remember(context) {
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName
+    }
     var perms by remember { mutableStateOf(Perms()) }
     var running by remember { mutableStateOf(OverlayService.alive) }
     var configured by remember { mutableStateOf(Prefs.relayBaseUrl.isNotBlank()) }
@@ -136,6 +139,13 @@ private fun HomeScreen(onSettings: () -> Unit) {
                 color = MaterialTheme.colorScheme.onBackground
             )
             Spacer(Modifier.height(6.dp))
+            versionName?.let {
+                Text(
+                    text = "Wersja $it",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+            }
             val hostLabel = relayHost.ifBlank { "relay" }
             Text(
                 text = when {
