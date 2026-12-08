@@ -1,14 +1,24 @@
 package dev.voicecraft.app
 
+import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 import org.json.JSONObject
+import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -24,7 +34,8 @@ object RelayApi {
     data class Outcome(
         val text: String? = null,
         val error: String? = null,
-        val retryable: Boolean = false
+        val retryable: Boolean = false,
+        val canRetryRecording: Boolean = false
     )
 
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -114,12 +125,48 @@ object RelayApi {
         Outcome(error = firstError ?: "Brak sieci Tailscale")
     }
 
-    suspend fun transcribe(audio: CapturedAudio): Outcome = withContext(Dispatchers.IO) {
+    suspend fun transcribeWithRecovery(
+        context: Context,
+        audio: CapturedAudio,
+        onConnecting: () -> Unit
+    ): Outcome {
         val urls = candidateUrls()
-        if (urls.isEmpty()) return@withContext Outcome(error = "Brak adresu relay")
         val token = Prefs.relayToken
+        val vpnBefore = TailscaleRecovery.vpn(context)
+        val tailnetUrls = urls.filter(TailscaleRecovery::isTailnetRelay)
+        if (urls.isEmpty()) return Outcome(error = "Brak adresu relay")
+        // A MagicDNS short name can also resolve on a LAN. Only contact known
+        // tailnet hosts on their VPN, even if a custom LAN backup is configured.
+        val scoped = vpnBefore.network?.let { TailscaleRecovery.transport(client, it) }
+        val reachable = urls.filter { scoped != null || !TailscaleRecovery.isKnownTailnetRelay(it) }
+        val first = if (reachable.isEmpty()) {
+            Outcome(error = "Brak połączenia z Tailscale", retryable = true, canRetryRecording = true)
+        } else {
+            upload(audio, reachable, token) { base ->
+                if (scoped != null && TailscaleRecovery.isKnownTailnetRelay(base)) scoped else client
+            }
+        }
+        if (!first.canRetryRecording || tailnetUrls.isEmpty()) return first
 
+        return recoverUnsentRecording(
+            first, vpnBefore.state, TailscaleRecovery.vpn(context).state, onConnecting,
+            connect = { TailscaleRecovery.connect(context) },
+            retryWhenReady = {
+                val route = TailscaleRecovery.awaitRelay(context, tailnetUrls, token.isNotBlank(), client)
+                route?.let { upload(audio, listOf(it.base), token) { _ -> it.client } }
+            }
+        )
+    }
+
+    private suspend fun upload(
+        audio: CapturedAudio,
+        urls: List<String>,
+        token: String,
+        transport: (String) -> OkHttpClient
+    ): Outcome = withContext(Dispatchers.IO) {
+        var allUnsent = true
         for ((index, base) in urls.withIndex()) {
+            currentCoroutineContext().ensureActive()
             val form = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
                 .addFormDataPart(
@@ -129,16 +176,30 @@ object RelayApi {
                 )
                 .build()
 
+            // Prevent transparent replay after a lost response. An upload can be retried
+            // automatically only while none of its multipart body has been written.
+            var bodyStarted = false
+            val uploadBody = object : RequestBody() {
+                override fun contentType() = form.contentType()
+                override fun contentLength() = form.contentLength()
+                override fun isOneShot() = true
+                override fun writeTo(sink: BufferedSink) {
+                    bodyStarted = true
+                    form.writeTo(sink)
+                }
+            }
+
             val builder = Request.Builder()
                 .url("$base/v1/audio/transcriptions")
-                .post(form)
+                .post(uploadBody)
             if (token.isNotBlank()) {
                 builder.addHeader("Authorization", "Bearer $token")
             }
             val request = builder.build()
 
             try {
-                client.newCall(request).execute().use { response ->
+                transport(base).newCall(request).execute().use { response ->
+                    allUnsent = false
                     val body = response.body?.string().orEmpty()
                     if (response.isSuccessful) {
                         Log.i(TAG, "transcribe $base (${audio.bytes.size}B ${audio.fileName}) -> HTTP ${response.code}")
@@ -161,18 +222,27 @@ object RelayApi {
                         )
                     }
                 }
-            } catch (t: Throwable) {
+            } catch (t: IOException) {
                 val err = formatError(t)
                 Log.w(TAG, "transcribe $base failed: $err")
-                if (index + 1 < urls.size) {
+                val unsent = !bodyStarted && isConnectFailure(t)
+                allUnsent = allUnsent && unsent
+                if (unsent && index + 1 < urls.size) {
                     Log.w(TAG, "failing over to backup relay")
                     continue
                 }
-                return@withContext Outcome(error = err, retryable = true)
+                return@withContext Outcome(
+                    error = if (allUnsent) "Nie można połączyć się z relayem" else err,
+                    retryable = true, canRetryRecording = allUnsent
+                )
             }
         }
         Outcome(error = "Brak sieci", retryable = true)
     }
+
+    internal fun isConnectFailure(error: IOException): Boolean =
+        error is UnknownHostException || error is ConnectException ||
+            error is NoRouteToHostException || error is SocketTimeoutException
 
     private fun describe(code: Int, body: String): String {
         val message = runCatching {

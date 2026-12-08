@@ -4,6 +4,15 @@ Floating dictation bubble for Android. Records audio, posts it to the Studio
 `voicecraft-relay` over Tailscale, and inserts the cleaned transcript into the
 focused field via Accessibility.
 
+## Resuming a disconnected tailnet
+
+After dictation, VoiceCraft can ask the installed Tailscale app to connect,
+wait for the configured relay, and transcribe the original recording. Sign
+in to Tailscale and approve its VPN configuration on the phone first. If
+another VPN is active or the relay stays offline, tap the bubble after fixing
+the connection to retry. The pending recording stays in memory until you
+retry, discard it from the notification, or stop the service.
+
 ## Build
 
 ```bash

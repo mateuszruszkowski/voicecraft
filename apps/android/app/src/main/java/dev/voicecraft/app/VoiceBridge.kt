@@ -25,6 +25,14 @@ object VoiceBridge {
     private val focusListeners = CopyOnWriteArrayList<FocusListener>()
     private val insertHandler = AtomicReference<InsertHandler?>(null)
 
+    // Both accessibility updates and overlay callbacks run on the main thread.
+    var targetRevision: Long = 0
+        private set
+
+    fun targetChanged() {
+        targetRevision++
+    }
+
     @Volatile
     var fieldFocused: Boolean = false
         private set

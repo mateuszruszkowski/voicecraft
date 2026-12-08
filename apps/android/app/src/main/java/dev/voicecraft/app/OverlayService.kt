@@ -37,7 +37,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 /**
@@ -85,6 +84,8 @@ class OverlayService : Service() {
     private var lastText: String? = null
     private var pendingInsert: Job? = null
     private var resetJob: Job? = null
+    private var pendingAudio: CapturedAudio? = null
+    private var captureTarget = 0L
 
     private val density by lazy { resources.displayMetrics.density }
     private val touchSlop by lazy { ViewConfiguration.get(this).scaledTouchSlop }
@@ -144,6 +145,11 @@ class OverlayService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "discard_audio" && pendingAudio != null && !busy) {
+            pendingAudio = null
+            neutral("Nagranie odrzucone")
+            updateBubbleVisibility()
+        }
         if (intent?.action == "stop") {
             stopSelf()
             return START_NOT_STICKY
@@ -227,7 +233,7 @@ class OverlayService : Service() {
                 pressJob?.cancel()
                 pressJob = scope.launch {
                     delay(Prefs.pressDelayMs.toLong())
-                    if (pressed && !dragging && Prefs.trigger == Trigger.HOLD) beginRecord()
+                    if (pressed && !dragging && pendingAudio == null && Prefs.trigger == Trigger.HOLD) beginRecord()
                 }
                 return true
             }
@@ -271,6 +277,8 @@ class OverlayService : Service() {
                     Prefs.bubbleX = p.x
                     Prefs.bubbleY = p.y
                     runCatching { wm.updateViewLayout(b, p) }
+                } else if (pendingAudio != null) {
+                    pendingAudio?.let { upload(it) }
                 } else {
                     when (Prefs.trigger) {
                         Trigger.HOLD -> if (capture.isRecording) endRecord()
@@ -305,7 +313,7 @@ class OverlayService : Service() {
     private fun updateBubbleVisibility() {
         val b = bubble ?: return
         val p = params ?: return
-        val show = !Prefs.onlyWhenFocused || fieldFocused || capture.isRecording || busy
+        val show = !Prefs.onlyWhenFocused || fieldFocused || capture.isRecording || busy || pendingAudio != null
         p.alpha = if (show) 1f else 0f
         p.flags = if (show) BASE_FLAGS else BASE_FLAGS or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         runCatching { wm.updateViewLayout(b, p) }
@@ -331,6 +339,7 @@ class OverlayService : Service() {
             fail("Microphone unavailable")
             return
         }
+        captureTarget = VoiceBridge.targetRevision
         setBubbleState(BubbleView.RECORDING)
         setStatus("Listening")
         vibrate(16)
@@ -355,6 +364,14 @@ class OverlayService : Service() {
             return
         }
 
+        upload(audio)
+    }
+
+    private fun upload(audio: CapturedAudio) {
+        if (busy) return
+        val manualRetry = pendingAudio != null
+        pendingAudio = null
+        resetJob?.cancel()
         busy = true
         setBubbleState(BubbleView.BUSY)
         setStatus("Transcribing")
@@ -363,12 +380,24 @@ class OverlayService : Service() {
         Log.i(TAG, "upload ${audio.bytes.size}B ${audio.fileName}")
 
         scope.launch {
-            val outcome = withContext(Dispatchers.IO) { RelayApi.transcribe(audio) }
+            var recovering = manualRetry
+            val outcome = RelayApi.transcribeWithRecovery(this@OverlayService, audio) {
+                recovering = true
+                setStatus("Łączenie z Tailscale…")
+            }
             busy = false
             val text = outcome.text
             Log.i(TAG, "transcribe textLen=${text?.length ?: 0} err=${outcome.error}")
-            if (text.isNullOrBlank()) {
+            if (outcome.canRetryRecording) {
+                pendingAudio = audio
+                val message = "${outcome.error ?: "Relay niedostępny"}. Stuknij dymek, aby ponowić."
+                setBubbleState(BubbleView.ERROR)
+                setStatus(message)
+                toast(message)
+            } else if (text.isNullOrBlank()) {
                 fail(outcome.error ?: "Nic nie rozpoznano")
+            } else if (recovering && (!fieldFocused || VoiceBridge.targetRevision != captureTarget)) {
+                fallbackToClipboard(text)
             } else {
                 lastText = text
                 requestInsert(text)
@@ -517,6 +546,14 @@ class OverlayService : Service() {
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setContentIntent(tap)
-            .build()
+            .apply {
+                if (pendingAudio != null) {
+                    val discard = PendingIntent.getService(
+                        this@OverlayService, 1, Intent(this@OverlayService, OverlayService::class.java)
+                            .setAction("discard_audio"), PendingIntent.FLAG_IMMUTABLE
+                    )
+                    addAction(0, "Odrzuć nagranie", discard)
+                }
+            }.build()
     }
 }

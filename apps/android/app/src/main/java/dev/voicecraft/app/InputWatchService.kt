@@ -197,17 +197,21 @@ class InputWatchService : AccessibilityService() {
         val root = rootInActiveWindow ?: return null
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (focused != null && focused.isEditable && focused.isVisibleToUser) {
-            lastTarget = AccessibilityNodeInfo.obtain(focused)
-            lastEditablePackage = focused.packageName?.toString().orEmpty()
+            rememberTarget(focused)
             return focused
         }
         val found = searchFocused(root, 0)
         if (found != null) {
-            lastTarget = AccessibilityNodeInfo.obtain(found)
-            lastEditablePackage = found.packageName?.toString().orEmpty()
+            rememberTarget(found)
         }
         return found
     }.getOrNull()
+
+    private fun rememberTarget(node: AccessibilityNodeInfo) {
+        if (lastTarget != node) VoiceBridge.targetChanged()
+        lastTarget = AccessibilityNodeInfo.obtain(node)
+        lastEditablePackage = node.packageName?.toString().orEmpty()
+    }
 
     private fun searchFocused(node: AccessibilityNodeInfo?, depth: Int): AccessibilityNodeInfo? {
         if (node == null || depth > 16) return null
