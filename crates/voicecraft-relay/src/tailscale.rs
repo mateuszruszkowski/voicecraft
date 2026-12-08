@@ -1,6 +1,6 @@
 //! Tailscale `whois` peer verification for zero-token auth inside the tailnet.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -8,6 +8,7 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
+use serde::Serialize;
 use serde_json::Value;
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -16,6 +17,7 @@ use tracing::{debug, warn};
 const CLI_TIMEOUT: Duration = Duration::from_secs(3);
 const POSITIVE_TTL: Duration = Duration::from_secs(60);
 const NEGATIVE_TTL: Duration = Duration::from_secs(5);
+const PEERS_TTL: Duration = Duration::from_secs(15);
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TailscaleAuthMode {
@@ -165,6 +167,89 @@ pub fn parse_whois_peer(json: &str, self_info: &TailscaleSelf) -> Option<String>
     Some(node_name.split('.').next().unwrap_or(node_name).to_string())
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct TailscalePeerInfo {
+    pub name: String,
+    pub fqdn: String,
+    pub ip: String,
+    pub online: bool,
+}
+
+fn extract_peer(obj: &Value, default_online: bool) -> Option<TailscalePeerInfo> {
+    let ip = obj
+        .get("TailscaleIPs")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .find(|s| s.parse::<std::net::Ipv4Addr>().is_ok())?
+        .to_string();
+
+    let dns_name = obj
+        .get("DNSName")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_matches('.'))
+        .filter(|s| !s.is_empty());
+    let host_name = obj
+        .get("HostName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let fqdn = dns_name.or(host_name).unwrap_or(ip.as_str()).to_string();
+    let name = dns_name
+        .and_then(|d| d.split('.').next())
+        .filter(|s| !s.is_empty())
+        .or(host_name)
+        .unwrap_or(ip.as_str())
+        .to_string();
+    let online = obj
+        .get("Online")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default_online);
+
+    Some(TailscalePeerInfo {
+        name,
+        fqdn,
+        ip,
+        online,
+    })
+}
+
+/// Parses `tailscale status --json` into deduplicated IPv4 peers (`Self` + `Peer`).
+pub fn parse_status_peers(json: &str) -> Vec<TailscalePeerInfo> {
+    let Ok(v) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut peers = Vec::new();
+
+    if let Some(self_obj) = v.get("Self") {
+        if let Some(peer) = extract_peer(self_obj, true) {
+            if seen.insert(peer.ip.clone()) {
+                peers.push(peer);
+            }
+        }
+    }
+    if let Some(map) = v.get("Peer").and_then(|p| p.as_object()) {
+        for obj in map.values() {
+            if let Some(peer) = extract_peer(obj, false) {
+                if seen.insert(peer.ip.clone()) {
+                    peers.push(peer);
+                }
+            }
+        }
+    }
+
+    peers.sort_by(|a, b| {
+        (!a.online, a.name.to_ascii_lowercase(), &a.ip).cmp(&(
+            !b.online,
+            b.name.to_ascii_lowercase(),
+            &b.ip,
+        ))
+    });
+    peers
+}
+
 struct CacheEntry {
     expires_at: Instant,
     peer_name: Option<String>,
@@ -174,6 +259,7 @@ pub struct TailscaleVerifier {
     bin: PathBuf,
     self_info: RwLock<Option<TailscaleSelf>>,
     cache: RwLock<HashMap<IpAddr, CacheEntry>>,
+    peers_cache: RwLock<Option<(Instant, Vec<TailscalePeerInfo>)>>,
 }
 
 impl TailscaleVerifier {
@@ -182,11 +268,34 @@ impl TailscaleVerifier {
             bin,
             self_info: RwLock::new(None),
             cache: RwLock::new(HashMap::new()),
+            peers_cache: RwLock::new(None),
         }
     }
 
     pub async fn self_node_name(&self) -> Option<String> {
         self.ensure_self_info().await?.node_name
+    }
+
+    pub async fn list_peers(&self) -> Vec<TailscalePeerInfo> {
+        let now = Instant::now();
+        if let Ok(guard) = self.peers_cache.read() {
+            if let Some((expires_at, peers)) = guard.as_ref() {
+                if now < *expires_at {
+                    return peers.clone();
+                }
+            }
+        }
+
+        let Some(stdout) = self.run_cli(&["status", "--json"]).await else {
+            return Vec::new();
+        };
+        let peers = parse_status_peers(&stdout);
+        if !peers.is_empty() {
+            if let Ok(mut guard) = self.peers_cache.write() {
+                *guard = Some((now + PEERS_TTL, peers.clone()));
+            }
+        }
+        peers
     }
 
     /// Returns short peer name if `ip` belongs to the same tailnet (and user, if untagged).
@@ -387,5 +496,53 @@ mod tests {
             parse_whois_peer(r#"{"Node":{"Name":""}}"#, &self_info),
             None
         );
+    }
+
+    #[test]
+    fn parses_status_peers_json() {
+        let raw = r#"{
+            "Self": {
+                "HostName": "studio",
+                "DNSName": "studio.example-tailnet.ts.net.",
+                "TailscaleIPs": ["100.110.110.100", "fd7a:115c:a1e0::1"]
+            },
+            "Peer": {
+                "nodekey:1": {
+                    "HostName": "V2454A",
+                    "DNSName": "x200.example-tailnet.ts.net.",
+                    "TailscaleIPs": ["100.110.110.20"],
+                    "Online": true
+                },
+                "nodekey:2": {
+                    "HostName": "rogo",
+                    "DNSName": "rogo.example-tailnet.ts.net.",
+                    "TailscaleIPs": ["100.110.110.5"],
+                    "Online": true
+                },
+                "nodekey:3": {
+                    "HostName": "Tablet",
+                    "DNSName": "tablet.example-tailnet.ts.net.",
+                    "TailscaleIPs": ["100.109.231.118"],
+                    "Online": false
+                },
+                "nodekey:4": {
+                    "HostName": "ipv6-only",
+                    "DNSName": "v6.example-tailnet.ts.net.",
+                    "TailscaleIPs": ["fd7a:115c:a1e0::2"],
+                    "Online": true
+                }
+            }
+        }"#;
+        let peers = parse_status_peers(raw);
+        assert_eq!(peers.len(), 4);
+        assert_eq!(peers[0].name, "rogo");
+        assert!(peers[0].online);
+        assert_eq!(peers[1].name, "studio");
+        assert!(peers[1].online);
+        assert_eq!(peers[2].name, "x200");
+        assert!(peers[2].online);
+        assert_eq!(peers[3].name, "tablet");
+        assert!(!peers[3].online);
+        assert_eq!(peers[3].ip, "100.109.231.118");
     }
 }

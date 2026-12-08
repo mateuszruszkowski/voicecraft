@@ -37,7 +37,7 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties   # gitignored
 
 ## Settings
 
-- Tailscale relay device picker by MagicDNS name (auto-discovered from the active Tailscale VPN routes + PTR + `/health` probe; default `studio`, optional backup `rogo`)
+- Tailscale relay device picker by MagicDNS name (auto-discovered from Tailscale VPN routes + PTR or `/v1/tailscale/peers` relay fallback + `/health` probe; default `studio`, optional backup `rogo`)
 - Relay port (default `8893`, editable)
 - Relay bearer token (optional inside Tailscale — `voicecraft-relay` verifies the client node via `tailscale whois`)
 - Trigger: hold or tap

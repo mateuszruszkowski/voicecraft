@@ -58,6 +58,18 @@ object TailscaleDiscovery {
         .retryOnConnectionFailure(false)
         .build()
 
+    private val relayClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(1200, TimeUnit.MILLISECONDS)
+        .readTimeout(1500, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
+
+    private data class CandidatePeer(
+        val name: String,
+        val fqdn: String,
+        val ip: String
+    )
+
     fun isTailscaleV4(addr: Inet4Address): Boolean {
         val b = addr.address
         val b0 = b[0].toInt() and 0xFF
@@ -66,102 +78,189 @@ object TailscaleDiscovery {
     }
 
     @Suppress("DEPRECATION")
-    suspend fun discover(context: Context, port: Int): DiscoveryResult =
-        withContext(Dispatchers.IO) {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return@withContext DiscoveryResult(false, null, null, emptyList())
+    suspend fun discover(
+        context: Context,
+        port: Int,
+        token: String = Prefs.relayToken
+    ): DiscoveryResult = withContext(Dispatchers.IO) {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return@withContext DiscoveryResult(false, null, null, emptyList())
 
-            var vpnNetwork: Network? = null
-            var vpnLp: LinkProperties? = null
-            for (net in cm.allNetworks) {
-                val caps = cm.getNetworkCapabilities(net) ?: continue
-                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
-                val lp = cm.getLinkProperties(net) ?: continue
-                val hasTsAddr = lp.linkAddresses.any { la ->
-                    val addr = la.address
-                    addr is Inet4Address && isTailscaleV4(addr)
-                }
-                val hasTsDns = lp.dnsServers.any { it.hostAddress == TAILSCALE_DNS_IP }
-                if (hasTsAddr || hasTsDns) {
-                    vpnNetwork = net
-                    vpnLp = lp
-                    break
-                }
+        var vpnNetwork: Network? = null
+        var vpnLp: LinkProperties? = null
+        for (net in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(net) ?: continue
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+            val lp = cm.getLinkProperties(net) ?: continue
+            val hasTsAddr = lp.linkAddresses.any { la ->
+                val addr = la.address
+                addr is Inet4Address && isTailscaleV4(addr)
             }
-
-            if (vpnNetwork == null || vpnLp == null) {
-                Log.i(TAG, "tailscale VPN not active")
-                return@withContext DiscoveryResult(false, null, null, emptyList())
+            val hasTsDns = lp.dnsServers.any { it.hostAddress == TAILSCALE_DNS_IP }
+            if (hasTsAddr || hasTsDns) {
+                vpnNetwork = net
+                vpnLp = lp
+                break
             }
+        }
 
-            val selfIp = vpnLp.linkAddresses
-                .mapNotNull { it.address as? Inet4Address }
-                .firstOrNull { isTailscaleV4(it) }
-                ?.hostAddress
+        if (vpnNetwork == null || vpnLp == null) {
+            Log.i(TAG, "tailscale VPN not active")
+            return@withContext DiscoveryResult(false, null, null, emptyList())
+        }
 
-            val dnsServer = vpnLp.dnsServers
-                .firstOrNull { it.hostAddress == TAILSCALE_DNS_IP }
-                ?: runCatching { InetAddress.getByName(TAILSCALE_DNS_IP) }.getOrNull()
+        val selfIp = vpnLp.linkAddresses
+            .mapNotNull { it.address as? Inet4Address }
+            .firstOrNull { isTailscaleV4(it) }
+            ?.hostAddress
 
-            val domain = vpnLp.domains
-                ?.split(',', ' ')
-                ?.map { it.trim().trim('.') }
-                ?.firstOrNull { it.endsWith(".ts.net") || it.isNotBlank() }
+        val dnsServer = vpnLp.dnsServers
+            .firstOrNull { it.hostAddress == TAILSCALE_DNS_IP }
+            ?: runCatching { InetAddress.getByName(TAILSCALE_DNS_IP) }.getOrNull()
 
-            val peerIps = vpnLp.routes
-                .asSequence()
-                .mapNotNull { route ->
-                    val dest = route.destination
-                    val addr = dest.address as? Inet4Address ?: return@mapNotNull null
-                    if (dest.prefixLength != 32 || !isTailscaleV4(addr)) return@mapNotNull null
-                    addr.hostAddress
-                }
-                .filter { ip -> ip != TAILSCALE_DNS_IP && ip != selfIp }
-                .distinct()
-                .toList()
+        val domain = vpnLp.domains
+            ?.split(',', ' ')
+            ?.map { it.trim().trim('.') }
+            ?.firstOrNull { it.endsWith(".ts.net") || it.isNotBlank() }
 
-            val resolved = coroutineScope {
-                peerIps.map { ip ->
+        val routePeerIps = vpnLp.routes
+            .asSequence()
+            .mapNotNull { route ->
+                val dest = route.destination
+                val addr = dest.address as? Inet4Address ?: return@mapNotNull null
+                if (dest.prefixLength != 32 || !isTailscaleV4(addr)) return@mapNotNull null
+                addr.hostAddress
+            }
+            .filter { ip -> ip != TAILSCALE_DNS_IP && ip != selfIp }
+            .distinct()
+            .toList()
+
+        val seedUrls = listOf(
+            Prefs.relayBaseUrl,
+            Prefs.fallbackRelayUrl,
+            "http://studio:$port",
+            "http://rogo:$port"
+        ).map { it.trimEnd('/') }.filter { it.isNotBlank() }.distinct()
+
+        var source = "routes"
+        var candidates: List<CandidatePeer> = emptyList()
+
+        if (routePeerIps.isNotEmpty()) {
+            candidates = coroutineScope {
+                routePeerIps.map { ip ->
                     async {
-                        val nameDeferred = async {
-                            resolvePtrName(ip, dnsServer, vpnNetwork)
-                                ?: runCatching { InetAddress.getByName(ip).canonicalHostName }
-                                    .getOrNull()
-                                    ?.trimEnd('.')
-                                    ?.takeIf { it.isNotBlank() && it != ip }
-                        }
-                        val probeDeferred = async {
-                            probeHealth(ip, port)
-                        }
-                        val fqdn = nameDeferred.await() ?: ip
-                        val shortName = fqdn.substringBefore('.').ifBlank { ip }
-                        val (probe, authMode) = probeDeferred.await()
-                        TailscalePeer(
-                            name = shortName,
-                            fqdn = fqdn,
-                            ip = ip,
-                            probe = probe,
-                            authMode = authMode
-                        )
+                        val fqdn = resolvePtrName(ip, dnsServer, vpnNetwork)
+                            ?: runCatching { InetAddress.getByName(ip).canonicalHostName }
+                                .getOrNull()
+                                ?.trimEnd('.')
+                                ?.takeIf { it.isNotBlank() && it != ip }
+                            ?: ip
+                        val name = fqdn.substringBefore('.').ifBlank { ip }
+                        CandidatePeer(name = name, fqdn = fqdn, ip = ip)
                     }
                 }.awaitAll()
-            }.sortedWith(
-                compareBy<TailscalePeer>(
-                    { probeOrder(it.probe) },
-                    { it.name.lowercase() },
-                    { it.ip }
-                )
-            )
-
-            val readyCount = resolved.count { it.probe == RelayProbe.READY }
-            Log.i(TAG, "discovered ${resolved.size} peers ($readyCount ready) port=$port")
-            DiscoveryResult(
-                vpnActive = true,
-                selfIp = selfIp,
-                domain = domain,
-                peers = resolved
-            )
+            }
+        } else {
+            val fromRelay = fetchPeersFromRelay(seedUrls, token, selfIp)
+            if (fromRelay.isNotEmpty()) {
+                source = "relay"
+                candidates = fromRelay
+            } else {
+                source = "dns"
+                candidates = resolveDefaultHosts(selfIp)
+            }
         }
+
+        val resolved = coroutineScope {
+            candidates.map { candidate ->
+                async {
+                    val (probe, authMode) = probeHealth(candidate.ip, port)
+                    TailscalePeer(
+                        name = candidate.name,
+                        fqdn = candidate.fqdn,
+                        ip = candidate.ip,
+                        probe = probe,
+                        authMode = authMode
+                    )
+                }
+            }.awaitAll()
+        }.sortedWith(
+            compareBy<TailscalePeer>(
+                { probeOrder(it.probe) },
+                { it.name.lowercase() },
+                { it.ip }
+            )
+        )
+
+        val readyCount = resolved.count { it.probe == RelayProbe.READY }
+        Log.i(TAG, "discovered ${resolved.size} peers ($readyCount ready) source=$source port=$port")
+        DiscoveryResult(
+            vpnActive = true,
+            selfIp = selfIp,
+            domain = domain,
+            peers = resolved
+        )
+    }
+
+    private fun fetchPeersFromRelay(
+        seedUrls: List<String>,
+        token: String,
+        selfIp: String?
+    ): List<CandidatePeer> {
+        val primary = Prefs.relayBaseUrl.trimEnd('/')
+        val fallback = Prefs.fallbackRelayUrl.trimEnd('/')
+        for (seed in seedUrls) {
+            val builder = Request.Builder().url("$seed/v1/tailscale/peers").get()
+            if (token.isNotBlank() && (seed == primary || seed == fallback)) {
+                builder.addHeader("Authorization", "Bearer $token")
+            }
+            val parsed = runCatching {
+                relayClient.newCall(builder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use emptyList()
+                    val body = resp.body?.string().orEmpty()
+                    val arr = JSONObject(body).optJSONArray("peers") ?: return@use emptyList()
+                    val out = ArrayList<CandidatePeer>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val ip = obj.optString("ip", "").trim()
+                        if (ip.isBlank() || ip == selfIp) continue
+                        val fqdn = obj.optString("fqdn", ip).trim().ifBlank { ip }
+                        val name = obj.optString("name", fqdn.substringBefore('.')).trim().ifBlank { ip }
+                        out += CandidatePeer(name = name, fqdn = fqdn, ip = ip)
+                    }
+                    out
+                }
+            }.getOrNull().orEmpty()
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return emptyList()
+    }
+
+    private fun resolveDefaultHosts(selfIp: String?): List<CandidatePeer> {
+        val hosts = listOf(
+            Prefs.relayHost,
+            Prefs.fallbackHost,
+            Prefs.DEFAULT_RELAY_HOST,
+            Prefs.DEFAULT_FALLBACK_HOST
+        )
+            .map { it.trim().removePrefix("http://").removePrefix("https://").substringBefore('/').substringBefore(':') }
+            .filter { it.isNotBlank() }
+            .distinct()
+
+        val seenIps = HashSet<String>()
+        val out = mutableListOf<CandidatePeer>()
+        for (host in hosts) {
+            val addr = runCatching {
+                InetAddress.getAllByName(host).firstOrNull { it is Inet4Address }
+            }.getOrNull() as? Inet4Address ?: continue
+            val ip = addr.hostAddress ?: continue
+            if (ip == selfIp || !seenIps.add(ip)) continue
+            val fqdn = addr.canonicalHostName?.trimEnd('.')?.takeIf { it.isNotBlank() } ?: host
+            val name = host.substringBefore('.').ifBlank { fqdn.substringBefore('.') }
+            out += CandidatePeer(name = name, fqdn = fqdn, ip = ip)
+        }
+        return out
+    }
 
     private fun probeOrder(probe: RelayProbe): Int = when (probe) {
         RelayProbe.READY -> 0

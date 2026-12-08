@@ -146,6 +146,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .route("/health", get(health))
+        .route("/v1/tailscale/peers", get(tailscale_peers))
         .route("/v1/audio/transcriptions", post(transcribe))
         .route("/v1/cleanup/preview", post(cleanup_preview))
         .layer(TraceLayer::new_for_http())
@@ -239,6 +240,21 @@ async fn health(
         node,
     })
     .into_response()
+}
+
+async fn tailscale_peers(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = authorize(&state, &headers, peer.ip()).await {
+        return code.into_response();
+    }
+    let peers = match state.tailscale.as_ref() {
+        Some(ts) => ts.list_peers().await,
+        None => Vec::new(),
+    };
+    Json(json!({ "peers": peers })).into_response()
 }
 
 async fn cleanup_preview(
