@@ -1,5 +1,6 @@
 package dev.voicecraft.app
 
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
 
@@ -21,6 +22,12 @@ object VoiceBridge {
         /** @return true when the transcript was written into a field. */
         fun insert(text: String): Boolean
     }
+
+    fun interface HomeTest {
+        fun showTranscript(text: String)
+    }
+
+    internal val visibleHome = MutableStateFlow<HomeTest?>(null)
 
     private val focusListeners = CopyOnWriteArrayList<FocusListener>()
     private val insertHandler = AtomicReference<InsertHandler?>(null)
@@ -49,6 +56,8 @@ object VoiceBridge {
     fun setInsertHandler(handler: InsertHandler?) {
         insertHandler.set(handler)
     }
+
+    val canInsert: Boolean get() = insertHandler.get() != null
 
     fun notifyFocus(focused: Boolean) {
         fieldFocused = focused

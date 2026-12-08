@@ -12,6 +12,7 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.viewModels
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -57,14 +58,64 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.ViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private val homeTest by viewModels<HomeTestResult>()
+    private var settingsOpen by mutableStateOf(false)
+    private var resumed = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Prefs.init(this)
-        setContent { App() }
+        settingsOpen = savedInstanceState?.getBoolean("settings_open") ?: false
+        setContent {
+            App(homeTest, settingsOpen) { open ->
+                settingsOpen = open
+                updateHomeTarget()
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        updateHomeTarget()
+    }
+
+    override fun onPause() {
+        resumed = false
+        updateHomeTarget()
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        updateHomeTarget(hasFocus)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("settings_open", settingsOpen)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun updateHomeTarget(focused: Boolean = window.decorView.hasWindowFocus()) {
+        if (resumed && focused && !settingsOpen) {
+            VoiceBridge.visibleHome.value = homeTest
+        } else {
+            VoiceBridge.visibleHome.compareAndSet(homeTest, null)
+        }
+    }
+}
+
+class HomeTestResult : ViewModel(), VoiceBridge.HomeTest {
+    var transcript by mutableStateOf("")
+        private set
+
+    override fun showTranscript(text: String) {
+        transcript = text
     }
 }
 
@@ -77,29 +128,29 @@ private data class Perms(
 private val PhoneWidth = 460.dp
 
 @Composable
-private fun App() {
+private fun App(homeTest: HomeTestResult, settingsOpen: Boolean, showSettings: (Boolean) -> Unit) {
     var themeMode by remember { mutableStateOf(Prefs.themeMode) }
-    var screen by remember { mutableStateOf(0) }
 
     BubbleTheme(themeMode) {
         Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
-            when (screen) {
-                1 -> SettingsScreen(
+            if (settingsOpen) {
+                SettingsScreen(
                     themeMode = themeMode,
                     onTheme = {
                         themeMode = it
                         Prefs.themeMode = it
                     },
-                    onDone = { screen = 0 }
+                    onDone = { showSettings(false) }
                 )
-                else -> HomeScreen(onSettings = { screen = 1 })
+            } else {
+                HomeScreen(homeTest, onSettings = { showSettings(true) })
             }
         }
     }
 }
 
 @Composable
-private fun HomeScreen(onSettings: () -> Unit) {
+private fun HomeScreen(homeTest: HomeTestResult, onSettings: () -> Unit) {
     val context = LocalContext.current
     val versionName = remember(context) {
         context.packageManager.getPackageInfo(context.packageName, 0).versionName
@@ -129,6 +180,7 @@ private fun HomeScreen(onSettings: () -> Unit) {
                 .widthIn(max = PhoneWidth)
                 .fillMaxWidth()
                 .fillMaxSize()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 26.dp)
         ) {
             Spacer(Modifier.height(56.dp))
@@ -164,7 +216,7 @@ private fun HomeScreen(onSettings: () -> Unit) {
             PermRow("Relay Tailscale (${relayHost.ifBlank { "brak" }})", configured) { onSettings() }
 
             Spacer(Modifier.height(28.dp))
-            val ready = perms.mic && perms.overlay && perms.accessibility && configured
+            val ready = perms.mic && perms.overlay && configured
             Button(
                 onClick = {
                     if (running) stopOverlay(context) else startOverlay(context)
@@ -176,11 +228,30 @@ private fun HomeScreen(onSettings: () -> Unit) {
             }
 
             Spacer(Modifier.height(12.dp))
+            Text("Test dyktowania", style = MaterialTheme.typography.titleMedium)
+            Text(
+                when {
+                    !running -> "Uruchom chmurkę, aby przetestować dyktowanie."
+                    Prefs.trigger == Trigger.HOLD -> "Przytrzymaj chmurkę, powiedz kilka słów i puść."
+                    else -> "Stuknij chmurkę, powiedz kilka słów i stuknij ją ponownie."
+                },
+                style = MaterialTheme.typography.bodyMedium
+            )
+            if (homeTest.transcript.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text(homeTest.transcript, style = MaterialTheme.typography.bodyLarge)
+            }
+            if (!perms.accessibility) {
+                Text(
+                    "Aby wstawiać tekst w innych aplikacjach, włącz Accessibility.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
             TextButton(onClick = onSettings, modifier = Modifier.align(Alignment.End)) {
                 Text("Ustawienia")
             }
 
-            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.height(16.dp))
             Text(
                 text = "Audio idzie Tailscale → relay → ChatGPT (sesja Codex). Token w Tailscale jest opcjonalny.",
                 fontSize = 12.sp,

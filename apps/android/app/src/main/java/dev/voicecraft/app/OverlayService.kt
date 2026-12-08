@@ -86,6 +86,7 @@ class OverlayService : Service() {
     private var resetJob: Job? = null
     private var pendingAudio: CapturedAudio? = null
     private var captureTarget = 0L
+    private var captureHomeTest: VoiceBridge.HomeTest? = null
 
     private val density by lazy { resources.displayMetrics.density }
     private val touchSlop by lazy { ViewConfiguration.get(this).scaledTouchSlop }
@@ -138,7 +139,12 @@ class OverlayService : Service() {
         ContextCompat.registerReceiver(
             this, resultReceiver, IntentFilter(ACTION_INSERT_RESULT), ContextCompat.RECEIVER_NOT_EXPORTED
         )
-        addBubble()
+        if (!addBubble()) {
+            Prefs.running = false
+            stopSelf()
+            return
+        }
+        scope.launch { VoiceBridge.visibleHome.collect { updateBubbleVisibility() } }
         alive = true
         RelayApi.warmup()
         Log.i(TAG, "started url=${Prefs.relayBaseUrl} codec=${Prefs.audioCodec}")
@@ -147,6 +153,7 @@ class OverlayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "discard_audio" && pendingAudio != null && !busy) {
             pendingAudio = null
+            captureHomeTest = null
             neutral("Nagranie odrzucone")
             updateBubbleVisibility()
         }
@@ -181,9 +188,10 @@ class OverlayService : Service() {
 
     // ---------------------------------------------------------------- bubble
 
-    private fun addBubble() {
+    private fun addBubble(): Boolean {
         val size = (64 * density).toInt()
         val view = BubbleView(this)
+        view.contentDescription = "Chmurka VoiceCraft"
         view.setOnTouchListener { _, event -> onBubbleTouch(event) }
 
         val (sw, sh) = screenSize()
@@ -199,10 +207,18 @@ class OverlayService : Service() {
             y = if (Prefs.bubbleY >= 0) Prefs.bubbleY else sh / 2
         }
 
+        clamp(p)
+        try {
+            wm.addView(view, p)
+        } catch (e: RuntimeException) {
+            Log.e(TAG, "Cannot attach bubble", e)
+            toast("Nie udało się wyświetlić chmurki. Sprawdź uprawnienie do nakładek.")
+            return false
+        }
         bubble = view
         params = p
-        runCatching { wm.addView(view, p) }
         updateBubbleVisibility()
+        return true
     }
 
     private fun screenSize(): Pair<Int, Int> =
@@ -313,7 +329,8 @@ class OverlayService : Service() {
     private fun updateBubbleVisibility() {
         val b = bubble ?: return
         val p = params ?: return
-        val show = !Prefs.onlyWhenFocused || fieldFocused || capture.isRecording || busy || pendingAudio != null
+        val show = !Prefs.onlyWhenFocused || fieldFocused || VoiceBridge.visibleHome.value != null ||
+            capture.isRecording || busy || pendingAudio != null
         p.alpha = if (show) 1f else 0f
         p.flags = if (show) BASE_FLAGS else BASE_FLAGS or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         runCatching { wm.updateViewLayout(b, p) }
@@ -329,6 +346,11 @@ class OverlayService : Service() {
         if (busy || capture.isRecording) return
         resetJob?.cancel()
 
+        val home = VoiceBridge.visibleHome.value
+        if (home == null && !VoiceBridge.canInsert) {
+            fail("Włącz Accessibility, aby dyktować w innych aplikacjach.")
+            return
+        }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
@@ -340,6 +362,7 @@ class OverlayService : Service() {
             return
         }
         captureTarget = VoiceBridge.targetRevision
+        captureHomeTest = home
         setBubbleState(BubbleView.RECORDING)
         setStatus("Listening")
         vibrate(16)
@@ -349,6 +372,7 @@ class OverlayService : Service() {
     private fun cancelRecord() {
         if (!capture.isRecording) return
         capture.cancel()
+        captureHomeTest = null
         setBubbleState(BubbleView.IDLE)
         setStatus("Ready")
         updateBubbleVisibility()
@@ -358,6 +382,7 @@ class OverlayService : Service() {
         if (!capture.isRecording) return
         val audio = capture.stop()
         if (audio == null) {
+            captureHomeTest = null
             Log.w(TAG, "endRecord: audio too short / stop failed")
             neutral("Too short")
             updateBubbleVisibility()
@@ -387,6 +412,8 @@ class OverlayService : Service() {
             }
             busy = false
             val text = outcome.text
+            val homeTest = captureHomeTest
+            if (!outcome.canRetryRecording) captureHomeTest = null
             Log.i(TAG, "transcribe textLen=${text?.length ?: 0} err=${outcome.error}")
             if (outcome.canRetryRecording) {
                 pendingAudio = audio
@@ -396,6 +423,9 @@ class OverlayService : Service() {
                 toast(message)
             } else if (text.isNullOrBlank()) {
                 fail(outcome.error ?: "Nic nie rozpoznano")
+            } else if (homeTest != null) {
+                homeTest.showTranscript(text)
+                settle("Test zakończony")
             } else if (recovering && (!fieldFocused || VoiceBridge.targetRevision != captureTarget)) {
                 fallbackToClipboard(text)
             } else {

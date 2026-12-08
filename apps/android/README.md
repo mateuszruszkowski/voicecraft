@@ -4,6 +4,13 @@ Floating dictation bubble for Android. Records audio, posts it to the Studio
 `voicecraft-relay` over Tailscale, and inserts the cleaned transcript into the
 focused field via Accessibility.
 
+## Test dictation on the phone
+
+On the home screen, start the bubble and follow the gesture shown under
+**Test dyktowania**. The bubble records through the normal relay path, and the
+transcript appears in that section. The home test also works with the
+focused-field-only setting enabled.
+
 ## Resuming a disconnected tailnet
 
 After dictation, VoiceCraft can ask the installed Tailscale app to connect,
